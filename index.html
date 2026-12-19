@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Particle Heart ✨ Hand Control</title>
+<style>
+:root{--bg:#000;--ink:#d8ecff;--panel:#0a1226d9;--line:#2b5cff66;--h:340;color-scheme:dark}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--bg);overflow:hidden;font-family:system-ui,"Segoe UI",sans-serif;color:var(--ink)}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+#bar{position:fixed;left:50%;transform:translateX(-50%);bottom:12px;width:min(94vw,640px);background:var(--panel);
+border:1px solid var(--line);border-radius:18px;padding:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;backdrop-filter:blur(8px)}
+button{font:inherit;font-size:.9rem;color:var(--ink);background:#0d1a3a;border:1px solid var(--line);border-radius:999px;padding:7px 13px;cursor:pointer}
+input[type=range]{width:100px;accent-color:hsl(var(--h),100%,60%)}
+label{font-size:.85rem;display:flex;align-items:center;gap:6px}
+#status{width:100%;text-align:center;font-size:.86rem;opacity:.9}
+details{width:100%;font-size:.82rem;opacity:.9}summary{cursor:pointer;text-align:center}
+details ul{margin:6px 0 0;padding-left:1.2em;line-height:1.55}
+.fs #bar,.fs #chip{opacity:0;transition:opacity .5s}.fs.show #bar,.fs.show #chip{opacity:1}
+#cam{position:fixed;left:10px;top:10px;width:132px;border-radius:12px;border:1px solid var(--line);transform:scaleX(-1);opacity:.85;display:none}
+#chip{position:fixed;right:12px;top:12px;font-size:.9rem;padding:6px 12px;border-radius:999px;background:var(--panel);border:1px solid var(--line)}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<video id="cam" playsinline muted></video>
+<audio id="bgm" loop preload="metadata">
+  <source src="./music.mp3" type="audio/mpeg">
+  <source src="music.mp3" type="audio/mpeg">
+  <source src="./3%20Ph%E1%BA%A3i%206%20%C4%90%E1%BB%ABng.mp3" type="audio/mpeg">
+</audio>
+<div id="chip">✊ Đang dừng</div>
+<div id="bar">
+  <div id="status">Bấm “Bật camera”, rồi <b>✋ mở bàn tay</b> để chạy, <b>✊ nắm tay</b> để dừng.</div>
+  <button id="camBtn">📷 Bật camera</button>
+  <button id="toggle">▶ Chạy</button>
+  <button id="next">⏭ Đổi cảnh</button>
+  <button id="mus">🎵 Nhạc</button>
+  <button id="fs">⛶ Toàn màn hình</button>
+  <label>Màu <input id="hue" type="range" min="0" max="360" value="340"></label>
+  <label>Âm lượng <input id="vol" type="range" min="0" max="1" step="0.05" value="0.7"></label>
+  <label>Tốc độ <input id="spd" type="range" min="0.6" max="3.5" step="0.1" value="1.8"></label>
+  <details><summary>Danh sách cử chỉ tay</summary><ul>
+    <li>✋ Mở bàn tay: chạy (đưa tay trái/phải đổi hướng xoay, lên/xuống nghiêng tim)</li>
+    <li>✊ Nắm tay: dừng, tim hợp lại</li>
+    <li>☝️ Chỉ một ngón: các hạt bị hút theo đầu ngón tay</li>
+    <li>✌️ Giơ hai ngón: chuyển sang cảnh tiếp theo</li>
+    <li>👌 Chụm ngón cái và ngón trỏ: nén tim lại, thả ra thì tim nổ tung</li>
+    <li>🙌 Hai bàn tay: kéo ra xa để phóng to, đưa lại gần để thu nhỏ</li>
+  </ul></details>
+</div>
+<script type="module">
+const TAU=Math.PI*2,MP="https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14",
+ MODEL="https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+const cv=document.getElementById("c"),ctx=cv.getContext("2d"),$=id=>document.getElementById(id);
+const mobile=matchMedia("(max-width:700px)").matches,N=mobile?3200:6500,RN=mobile?180:260;
+let W,H,DPR,S,cx,cy,baseY,hue=340;
+function size(){DPR=Math.min(devicePixelRatio||1,2);W=innerWidth;H=innerHeight;cv.width=W*DPR;cv.height=H*DPR;ctx.setTransform(DPR,0,0,DPR,0,0);
+ S=Math.min(W*.44,H*.37);cx=W/2;cy=H*.46;baseY=cy+S*1.18}
+addEventListener("resize",size);size();
+
+const ss=(a,b,x)=>{x=Math.min(1,Math.max(0,(x-a)/(b-a)));return x*x*(3-2*x)};
+const bump=(a,b,c,d,t)=>ss(a,b,t)*(1-ss(c,d,t)),clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const CYCLE=64;
+const SC=[{n:"Sóng hấp dẫn",t:6},{n:"Hệ quỹ đạo sao",t:16},{n:"Thiên hà xoắn ốc",t:29},{n:"Hố đen xoáy",t:38},{n:"Xuyên không gian",t:47}];
+const rings=[[0,.25],[1.1,0],[-1.1,1]].map(([a,b])=>[Math.cos(a),Math.sin(a),Math.cos(b),Math.sin(b)]);
+
+/* ---------- particles ---------- */
+const HR=187,ri=(a,b)=>a+Math.floor(Math.random()*(b-a+1));
+const hpt=sr=>{const t=Math.random()*TAU;return[16*Math.pow(Math.sin(t),3)*sr,-(13*Math.cos(t)-5*Math.cos(2*t)-2*Math.cos(3*t)-Math.cos(4*t))*sr]};
+const scat=(x,y,be)=>[x-(-be*Math.log(1-Math.random()))*x,y-(-be*Math.log(1-Math.random()))*y];
+const pool=[];for(let i=0;i<1400;i++)pool.push(hpt(11));
+const ps=[],buckets=[[],[],[],[],[]],NH=Math.round(N*.28);
+for(let i=0;i<N;i++){
+ const halo=i>=N-NH;let x,y,fx,fy,jx=0,jy=0,s,b;
+ if(!halo){
+  const e=pool[Math.random()*pool.length|0],k=Math.random(),edge=k<.1,q=edge?e:scat(e[0],e[1],k<.57?.06:.17);
+  x=q[0];y=q[1];const d2=x*x+y*y||1,f=1/Math.pow(d2,.52);
+  fx=f*x/HR;fy=f*y/HR;jx=ri(-1,1)/HR;jy=ri(-1,1)/HR;
+  s=edge?ri(1,3):(Math.random()<.75?1:2);b=edge?1:0;
+  const r=Math.random();if(r<.05)b=3;else if(r<.08)b=4;
+ }else{
+  const q=hpt(11.6),d2=q[0]*q[0]+q[1]*q[1]||1,g=1/Math.pow(d2,.6);
+  x=q[0]+ri(-14,14);y=q[1]+ri(-14,14);fx=q[0]*g/HR;fy=q[1]*g/HR;s=[1,2,2][ri(0,2)];b=2;
+ }
+ const hx=x/HR,hy=y/HR+.05,ty=Math.random()*2.35-1.1,u=(ty+1.1)/2.35;
+ ps.push({hx,hy,hz:(Math.random()-.5)*.4*(1-Math.hypot(hx,hy)*.45),fx,fy,jx,jy,hl:halo?1:0,hr:Math.random(),
+  dth:Math.random()*TAU,drho:.12+Math.pow(Math.random(),.8)*1.9,dy:Math.random()-.5,
+  tth:Math.random()*TAU,trho:.08+.95*Math.pow(u,1.3)*(.6+Math.random()*.6),ty,
+  g:Math.random()<.45?1:0,oi:Math.random()*3|0,oth:Math.random()*TAU,orho:1.2+Math.random()*.35,
+  w:Math.random(),wth:Math.random()*TAU,d:Math.random(),s,b});
+ buckets[b].push(i)}
+const pos=new Float32Array(N*3);
+const ring=[];for(let i=0;i<RN;i++)ring.push({a:Math.random()*TAU,k:.55+Math.random()*.5,sp:.003+Math.random()*.008,j:Math.random()});
+
+/* ---------- music ---------- */
+const bgm=$("bgm");let musOn=false,musManual=false;bgm.volume=0.7;
+function musPlay(){
+ const p=bgm.play();
+ if(!p)return;
+ p.then(()=>{
+  musOn=true;musManual=false;$("mus").textContent="🔊 Nhạc";
+ }).catch(err=>{
+  console.warn("bgm.play() failed:",err);
+  $("status").textContent="Chưa phát được nhạc. Bấm 🎵 Nhạc để thử lại, và kiểm tra file music.mp3 cùng thư mục với HTML.";
+ });
+}
+function musPause(){bgm.pause();musOn=false;$("mus").textContent="🎵 Nhạc"}
+$("mus").onclick=()=>{if(musOn){musManual=true;musPause()}else musPlay()};
+$("vol").oninput=e=>{
+ const v=Number(e.target.value);
+ bgm.volume=v>1?clamp(v/100,0,1):clamp(isNaN(v)?0:v,0,1);
+};
+bgm.addEventListener("error",()=>{
+ const code=bgm.error?bgm.error.code:0;
+ const reason={1:"bị hủy tải",2:"lỗi mạng / 404 (không thấy file nhạc)",3:"lỗi giải mã (file MP3 hỏng)",4:"định dạng không hỗ trợ"}[code]||"không rõ";
+ console.error("Audio error:",code,reason,bgm.currentSrc);
+ $("status").textContent=`Lỗi nhạc (code ${code}: ${reason}). Đặt file music.mp3 (hoặc 3 Phải 6 Đừng.mp3) cùng thư mục với HTML.`;
+});
+
+/* ---------- state ---------- */
+let SPD=1.8;
+const AN=mobile?500:1000,amb=[],ambB=[[],[],[]];let ga=0;
+for(let i=0;i<AN;i++){const r=Math.pow(Math.random(),1.15),arm=i%3,
+ a0=Math.random()<.15?Math.random()*TAU:arm*TAU/3+r*5.2+(Math.random()-.5)*(.25+r*.7),cls=r<.22?1:(Math.random()<.2?2:0);
+ amb.push({r,a0,tw:Math.random()*TAU,s:cls===1?1.1:(Math.random()<.18?2:1.3)});ambB[cls].push(amb.length-1)}
+const stars=[],shoots=[],neb=[{h:0,r:.6,rx:.28,ry:.22,sp:.035,a:0},{h:70,r:.5,rx:.3,ry:.25,sp:-.03,a:2},{h:-60,r:.55,rx:.25,ry:.2,sp:.025,a:4}];
+for(let i=0;i<(mobile?120:280);i++)stars.push({x:Math.random(),y:Math.random(),z:Math.random(),tw:Math.random()*TAU,c:Math.random()<.3?(Math.random()-.5)*120:0});
+let running=false,energy=0,tl=0,yaw=0,steer=0,tiltT=0,tilt=0,seekTo=null,lastScene=0,
+ scaleT=1,scaleV=1,squeezeT=0,squeeze=0,pulse=0,attrT=0,attr=0,ax=0,ay=0,gesture="none",last=performance.now(),chipTxt="";
+function setRunning(v,msg){if(v&&!musOn&&!musManual)musPlay();running=v;$("toggle").textContent=v?"⏹ Dừng":"▶ Chạy";if(msg)$("status").textContent=msg}
+function nextScene(){
+ const now=performance.now();if(now-lastScene<1000)return;lastScene=now;
+ let i=SC.findIndex(s=>s.t>(seekTo!==null?seekTo:tl)+.5);if(i<0)i=0;
+ setRunning(true);seekTo=SC[i].t}
+$("toggle").onclick=()=>setRunning(!running);$("next").onclick=nextScene;
+addEventListener("keydown",e=>{if(e.code==="Space"){e.preventDefault();setRunning(!running)}});
+$("spd").oninput=e=>{SPD=+e.target.value};
+$("hue").oninput=e=>{hue=+e.target.value;document.documentElement.style.setProperty("--h",hue)};
+cv.addEventListener("pointerdown",e=>{attrT=1;ax=e.clientX;ay=e.clientY});
+cv.addEventListener("pointermove",e=>{if(attrT&&gesture!=="point"){ax=e.clientX;ay=e.clientY}});
+addEventListener("pointerup",()=>{if(gesture!=="point")attrT=0});
+
+/* ---------- render ---------- */
+function frame(now){
+ const dt=Math.min(.05,(now-last)/1000),k6=Math.min(1,dt*6);last=now;
+ energy+=((running?1:0)-energy)*Math.min(1,dt*1.1);
+ if(seekTo!==null){const step=dt*12,dist=(seekTo-tl+CYCLE)%CYCLE;if(dist<=step){tl=seekTo;seekTo=null}else tl=(tl+step)%CYCLE}
+ else if(energy>0)tl=(tl+dt*SPD*(running?1:.4))%CYCLE;
+ if(!running&&energy<.01&&seekTo===null){energy=0;tl=0}
+ const hs=running?Math.max(ss(51,54,tl),1-ss(1.5,3.5,tl)):1;
+ if(running)yaw+=dt*SPD*(.3+steer*.6)*(1-hs);
+ yaw+=(Math.round(yaw/TAU)*TAU-yaw)*Math.min(1,dt*(running?3:1.6)*hs);
+ squeeze+=(squeezeT-squeeze)*k6;attr+=(attrT-attr)*k6;scaleV+=(scaleT-scaleV)*Math.min(1,dt*4);
+ tilt+=((running?tiltT:0)-tilt)*Math.min(1,dt*3);pulse=Math.max(0,pulse-dt*1.3);
+ const cyw=Math.cos(yaw),syw=Math.sin(yaw),gs=scaleV*(1-.42*squeeze)*(1+pulse*.1),
+  sig=S*.6,cB=(2/Math.PI)*Math.sin(2.5*Math.PI*now/1000),ratio=10*cB,hal=4+6*(1+cB),hfrac=Math.min(1,(4500+5500*cB*cB)/10000),SZ=Math.max(1,S/187);
+
+ ctx.globalCompositeOperation="source-over";ctx.fillStyle="rgba(0,0,0,"+(.55-.33*energy).toFixed(2)+")";ctx.fillRect(0,0,W,H);
+ ctx.globalCompositeOperation="lighter";
+ for(const q of stars){const x=((q.x*W+yaw*q.z*30)%W+W)%W,sz=q.z>.8?2:1;
+  ctx.globalAlpha=(.25+.6*Math.abs(Math.sin(now/(500+q.z*400)+q.tw)))*(.4+.6*q.z);
+  ctx.fillStyle=q.c?`hsl(${(hue+q.c+360)%360},80%,85%)`:"#fff";ctx.fillRect(x,q.y*H,sz,sz)}
+ if(Math.random()<dt*(.25+energy*.6))shoots.push({x:Math.random()*W,y:Math.random()*H*.5,vx:(600+Math.random()*500)*(Math.random()<.5?-1:1),vy:300+Math.random()*300,l:1});
+ ctx.strokeStyle="#cfe8ff";ctx.lineWidth=1.6;
+ for(let i=shoots.length-1;i>=0;i--){const q=shoots[i];q.x+=q.vx*dt;q.y+=q.vy*dt;q.l-=dt*1.1;
+  if(q.l<=0){shoots.splice(i,1);continue}
+  ctx.globalAlpha=q.l;ctx.beginPath();ctx.moveTo(q.x,q.y);ctx.lineTo(q.x-q.vx*.09,q.y-q.vy*.09);ctx.stroke()}
+ ctx.globalAlpha=1;
+ const gr=ctx.createRadialGradient(cx,baseY,2,cx,baseY,S*.75);
+ gr.addColorStop(0,`hsla(${hue},100%,70%,.55)`);gr.addColorStop(.5,`hsla(${hue},100%,50%,.18)`);gr.addColorStop(1,`hsla(${hue},100%,40%,0)`);
+ ctx.save();ctx.translate(cx,baseY);ctx.scale(1,.2);ctx.translate(-cx,-baseY);ctx.fillStyle=gr;ctx.beginPath();ctx.arc(cx,baseY,S*.75,0,TAU);ctx.fill();ctx.restore();
+ ctx.fillStyle=`hsl(${hue},100%,78%)`;
+ for(const r of ring){r.a+=r.sp*(1+energy*2)*SPD;ctx.fillRect(cx+Math.cos(r.a)*S*.55*r.k,baseY+Math.sin(r.a)*S*.1*r.k+(r.j-.5)*4,1.6,1.6)}
+
+ ga+=dt*(.04+energy*.14*SPD);
+ const ct2=Math.cos(-.15),st2=Math.sin(-.15),
+  dX=Math.max(1.5,(W*.62)/(S*1.9)),dY=Math.max(1,(H*.62)/(S*1.73)),RM=Math.hypot(W,H)/(2*S)*1.05;
+ const ac=[`hsl(${hue},100%,78%)`,`hsl(${(hue+20)%360},90%,92%)`,`hsl(${(hue+30)%360},100%,72%)`];
+ for(let b=0;b<3;b++){ctx.fillStyle=ac[b];
+  for(const i of ambB[b]){const q=amb[i],a=q.a0+ga+Math.sin(now/2500+q.tw)*.04,ex=Math.cos(a)*q.r*W*.66,ey=Math.sin(a)*q.r*H*.66;
+   ctx.globalAlpha=(.25+.55*Math.abs(Math.sin(now/650+q.tw)))*(.45+.55*(1-q.r));
+   ctx.fillRect(cx+ex*ct2-ey*st2,cy+ex*st2+ey*ct2,q.s,q.s)}}
+ ctx.globalAlpha=1;
+ for(let i=0;i<N;i++){
+  const p=ps[i],ti=(tl-p.d*3+CYCLE)%CYCLE,
+   wW=energy*bump(2,4,9,11,ti),wO=energy*bump(11,13,20,22,ti)*p.g,
+   wD=energy*bump(22,26,32,36,ti),wT=energy*bump(32,36,40,44,ti),wX=energy*bump(40,44,50,54,ti),
+   wH=1-wD-wT-wX-wO;
+  let wox=0,woy=0,wsz=1;
+  /* heart (with shockwave ripple + heartbeat) */
+  const bx=p.hl?p.hx+hal*p.fx:p.hx-ratio*p.fx+p.jx,by=p.hl?p.hy+hal*p.fy:p.hy-ratio*p.fy+p.jy,
+   r0=Math.hypot(p.hx,p.hy),wave=Math.sin(r0*8-tl*3.2)*.07*wW,
+   kk=(1+wW*.05*Math.max(0,Math.sin(tl*3)))*(1-.22*wO)*(1+wave);
+  let X=bx*kk*wH,Y=by*kk*wH,Z=p.hz*(1+wave*3)*wH;
+  if(wO>0){const rr=rings[p.oi],th=p.oth+tl*(.6+.25*p.oi)*(p.oi%2?-1:1),
+    bx=Math.cos(th)*p.orho,bz=Math.sin(th)*p.orho,y1=-bz*rr[1],z1=bz*rr[0];
+   X+=(bx*rr[2]-y1*rr[3])*wO;Y+=(bx*rr[3]+y1*rr[2])*wO;Z+=z1*wO}
+  if(wD>0){const th=p.dth+p.drho*2.4+tl*.5/(.35+p.drho);
+   X+=Math.cos(th)*p.drho*wD;Z+=Math.sin(th)*p.drho*wD;Y+=(p.dy*.1+Math.sin(th*2+tl)*.05)*wD}
+  if(wT>0){const th=p.tth+tl*1.1/(.4+p.trho);
+   X+=Math.cos(th)*p.trho*wT;Z+=Math.sin(th)*p.trho*wT;Y+=p.ty*wT}
+  if(wX>0){const u=(p.w+tl*.3)%1,rho=.04+Math.pow(u,2.1)*RM,th=p.wth+rho*.22+tl*.08;
+   wox=Math.cos(th)*rho*S*wX;woy=Math.sin(th)*rho*S*wX;wsz=1+u*2.2*wX}
+  const sh=(1-wH)*.035;if(sh>0){X+=Math.sin(tl*1.3+p.dth*3)*sh;Z+=Math.cos(tl*1.1+p.tth*3)*sh}
+  if(pulse>0){const k=1+.9*pulse*(.4+.6*p.d);X*=k;Y*=k;Z*=k}
+  let xr=X*cyw+Z*syw;let zr=-X*syw+Z*cyw;xr*=1+(dX-1)*wD;zr*=1+(dY-1)*wD;
+  const ph=1.15*wD+tilt,yp=Y*Math.cos(ph)-zr*Math.sin(ph);zr=Y*Math.sin(ph)+zr*Math.cos(ph);
+  const sc=3.2/Math.max(.5,3.2-zr);
+  let sx=cx+xr*S*gs*sc+(Math.random()-.5)*.5+wox,sy=cy+yp*S*gs*sc+(Math.random()-.5)*.5+woy;
+  if(attr>.02){const dx=ax-sx,dy=ay-sy,f=Math.exp(-(dx*dx+dy*dy)/(2*sig*sig))*.9*attr;sx+=dx*f-dy*f*.3;sy+=dy*f+dx*f*.3}
+  pos[i*3]=sx;pos[i*3+1]=sy;pos[i*3+2]=p.s*sc*wsz*SZ*((p.hl&&p.hr>hfrac)?Math.max(0,1-wH):1);
+ }
+ const cols=[`hsl(${hue},100%,75%)`,`hsl(${hue},100%,86%)`,`hsl(${hue},100%,68%)`,`hsl(${(hue+22)%360},100%,72%)`,`hsl(${hue},50%,96%)`];
+ for(let b=0;b<5;b++){ctx.fillStyle=cols[b];for(const i of buckets[b])ctx.fillRect(pos[i*3],pos[i*3+1],pos[i*3+2],pos[i*3+2])}
+
+ const gl={open:"✋ Mở tay",fist:"✊ Nắm tay",point:"☝️ Chỉ tay",peace:"✌️ Đổi cảnh",pinch:"👌 Chụm tay",none:""}[gesture];
+ const sn=energy<.05?"Đang dừng":tl<11?SC[0].n:tl<22?SC[1].n:tl<36?SC[2].n:tl<44?SC[3].n:tl<54?SC[4].n:"Tinh vân tim";
+ const txt=(gl?gl+" · ":"")+sn;if(txt!==chipTxt){chipTxt=txt;$("chip").textContent=txt}
+ requestAnimationFrame(frame)
+}
+requestAnimationFrame(frame);
+
+/* ---------- fullscreen ---------- */
+const root=document.documentElement;let showT=0;
+function toggleFS(){
+ if(document.fullscreenElement||document.webkitFullscreenElement){(document.exitFullscreen||document.webkitExitFullscreen).call(document)}
+ else if(root.requestFullscreen||root.webkitRequestFullscreen){(root.requestFullscreen||root.webkitRequestFullscreen).call(root).catch(()=>{})}
+ else $("status").textContent="Trình duyệt này không hỗ trợ toàn màn hình. Trên iPhone: Chia sẻ → Thêm vào Màn hình chính, mở từ biểu tượng đó."}
+$("fs").onclick=toggleFS;
+addEventListener("keydown",e=>{if(e.key==="f"||e.key==="F")toggleFS()});
+function fsChange(){const on=!!(document.fullscreenElement||document.webkitFullscreenElement);
+ document.body.classList.toggle("fs",on);$("fs").textContent=on?"⛶ Thoát":"⛶ Toàn màn hình";size()}
+document.addEventListener("fullscreenchange",fsChange);document.addEventListener("webkitfullscreenchange",fsChange);
+addEventListener("pointermove",()=>{document.body.classList.add("show");clearTimeout(showT);showT=setTimeout(()=>document.body.classList.remove("show"),2500)});
+
+/* ---------- hand tracking ---------- */
+let landmarker=null,lastVT=-1,candidate="none",candN=0,noHand=0;
+const video=$("cam"),d2=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+function classify(lm){
+ const hs=d2(lm[0],lm[9]),ex=[[8,6],[12,10],[16,14],[20,18]].map(([t,p])=>d2(lm[t],lm[0])>d2(lm[p],lm[0])*1.12);
+ if(d2(lm[4],lm[8])/hs<.3&&(ex[1]||ex[2]||ex[3]))return"pinch";
+ const n=ex.filter(Boolean).length;
+ if(n===4)return"open";if(n===0)return"fist";
+ if(ex[0]&&!ex[1]&&!ex[2]&&!ex[3])return"point";
+ if(ex[0]&&ex[1]&&!ex[2]&&!ex[3])return"peace";
+ return"none"}
+function enter(g,old){
+ if(old==="pinch"){squeezeT=0;pulse=1}
+ if(old==="point")attrT=0;
+ if(g==="pinch")squeezeT=1;
+ if(g==="open")setRunning(true,"✋ Đang chạy. Thử ☝️ chỉ tay, ✌️ đổi cảnh, 👌 chụm tay, 🙌 hai tay.");
+ if(g==="fist")setRunning(false,"✊ Đã dừng. Mở tay để chạy lại.");
+ if(g==="peace")nextScene();
+ if(g==="point")attrT=1;
+ gesture=g}
+function detect(){
+ if(landmarker&&video.readyState>=2&&video.currentTime!==lastVT){
+  lastVT=video.currentTime;
+  const r=landmarker.detectForVideo(video,performance.now());
+  if(r.landmarks&&r.landmarks.length){
+   noHand=0;const lm=r.landmarks[0];
+   steer=clamp(((1-lm[9].x)-.5)*2,-1,1);tiltT=clamp((lm[9].y-.5)*1.1,-.55,.55);
+   ax=(1-lm[8].x)*W;ay=lm[8].y*H;
+   if(r.landmarks.length>1){const b=r.landmarks[1];scaleT=clamp(.5+Math.hypot(lm[9].x-b[9].x,lm[9].y-b[9].y)*1.6,.55,1.9)}else scaleT=1;
+   const g=classify(lm);
+   if(g===candidate)candN++;else{candidate=g;candN=1}
+   if(candN>=4&&g!==gesture)enter(g,gesture);
+  }else if(++noHand>12&&gesture!=="none"){enter("none",gesture);scaleT=1}
+ }
+ requestAnimationFrame(detect)}
+$("camBtn").onclick=async()=>{
+ const st=$("status");$("camBtn").disabled=true;
+ try{
+  st.textContent="Đang tải bộ nhận diện bàn tay…";
+  const mp=await import(MP+"/+esm"),fs=await mp.FilesetResolver.forVisionTasks(MP+"/wasm"),
+   opt=d=>({baseOptions:{modelAssetPath:MODEL,delegate:d},runningMode:"VIDEO",numHands:2});
+  try{landmarker=await mp.HandLandmarker.createFromOptions(fs,opt("GPU"))}catch(e){landmarker=await mp.HandLandmarker.createFromOptions(fs,opt("CPU"))}
+  const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"user",width:640,height:480},audio:false});
+  video.srcObject=stream;await video.play();video.style.display="block";
+  st.textContent="Camera sẵn sàng: ✋ mở bàn tay để chạy, ✊ nắm tay để dừng.";
+  $("camBtn").textContent="📷 Đang bật";requestAnimationFrame(detect);
+ }catch(e){
+  $("camBtn").disabled=false;
+  st.textContent="Không bật được camera ("+(e.message||e.name)+"). Cần mở bằng https và cho phép camera. Tạm dùng nút Chạy/Dừng, Đổi cảnh hoặc phím Space.";
+ }
+};
+</script>
+</body>
+</html>
